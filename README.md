@@ -148,6 +148,9 @@ FTP(S). Relevant options (global or per job):
   addition to the system's own known hosts, to verify the server's host
   key.
 
+A server that sends no data for 30 seconds is treated as a connection
+error: the attempt is aborted and repeated according to `retries`.
+
 The server's host key is **always verified** (against the system's known
 hosts and/or `known_hosts_file`) and the connection is refused if it is
 unknown or does not match - there is no option to disable this, the same

@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import smtplib
+import socket
 import ssl
 import stat
 import sys
@@ -49,6 +50,8 @@ VALID_PROTOCOLS = ("ftp", "sftp")
 DEFAULT_PROTOCOL = "ftp"
 DEFAULT_FTP_PORT = 21
 DEFAULT_SFTP_PORT = 22
+# Seconds without any data from the SFTP server before the connection is given up.
+SFTP_TIMEOUT = 30.0
 DEFAULT_RETRIES = 0
 DEFAULT_RETRY_BACKOFF = 5.0
 DEFAULT_CHECK_DISK_SPACE = True
@@ -506,7 +509,13 @@ def connect_sftp(
             key_filename=ssh_key_file,
             timeout=30,
         )
-        sftp = client.open_sftp()
+        # client.connect(timeout=...) only covers the connection setup. Without a
+        # timeout on the channel itself, a server that stops answering would
+        # block the run forever.
+        channel = client.get_transport().open_session(timeout=SFTP_TIMEOUT)
+        channel.settimeout(SFTP_TIMEOUT)
+        channel.invoke_subsystem("sftp")
+        sftp = paramiko.SFTPClient(channel)
         logger.info("Connected via SFTP (host key verified) to %s:%d", sourceserver, port)
         return sftp, client
     except (paramiko.SSHException, OSError) as exc:
@@ -760,6 +769,13 @@ def mirror_sftp(
                     os.utime(local_path, (mtime, mtime))
                 stats["files"] += 1
                 stats["bytes"] += actual_size
+            except socket.timeout as exc:
+                # Not a problem of this one file: every further request would
+                # run into the same timeout, so give up on the connection.
+                raise DownloadError(
+                    f"SFTP server stopped responding while reading {remote_path} "
+                    f"(no data for {SFTP_TIMEOUT:.0f} s)"
+                ) from exc
             except (OSError, paramiko.SSHException) as exc:
                 logger.warning("Skipping unreadable file %s: %s", remote_path, exc)
                 skipped.append(f"{remote_path}: {exc}")
