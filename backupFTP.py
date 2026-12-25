@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import fcntl
 import fnmatch
 import ftplib
 import getpass
@@ -28,6 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
+from typing import IO
 
 try:
     import paramiko
@@ -42,6 +44,7 @@ DEFAULT_SMTP_PORT = 25
 DEFAULT_KEEP_GENERATIONS = 7
 
 VALID_JOB_KEY = re.compile(r"^[a-zA-Z0-9_-]+$")
+LOCK_FILE_NAME = ".lock"
 DEFAULT_NOTIFY_ON_SUCCESS = True
 VALID_TLS_MODES = ("required", "preferred", "off")
 DEFAULT_TLS_MODE = "required"
@@ -1095,8 +1098,67 @@ def _connect_and_mirror(
             _clear_directory(tmp_dir)
 
 
+def _acquire_job_lock(job_base_dir: Path) -> IO[str] | None:
+    """Takes an exclusive, non-blocking lock for a job directory.
+
+    Returns the open lock file (closing it releases the lock), or None if
+    another process holds the lock. The kernel drops the lock when its owner
+    exits, so a crashed run never leaves a stale lock behind.
+    """
+    lock_file = open(job_base_dir / LOCK_FILE_NAME, "w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_file.close()
+        return None
+    except OSError as exc:
+        # e.g. a network filesystem without lock support: a backup without
+        # this protection is better than none.
+        print(f"Warning: cannot lock {job_base_dir} ({exc}), continuing without a lock", file=sys.stderr)
+    return lock_file
+
+
+def _report_locked_job(job: JobConfig, job_base_dir: Path) -> None:
+    """Logs and mails that a run was refused because another one is active."""
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path = job_base_dir / f"{timestamp}.failed.log"
+    logger = setup_logging(job.name, log_path)
+    try:
+        error = BackupError("another run of this job is still active - this run was not started")
+        logger.error("Backup for '%s' not started: %s", job.name, error)
+        try:
+            smtp_password = get_smtp_password(job)
+        except ConfigError as exc:
+            logger.error("No SMTP password available: %s", exc)
+            smtp_password = None
+        _notify_failure(job, log_path, error, smtp_password, logger)
+    finally:
+        for handler in list(logger.handlers):
+            handler.close()
+            logger.removeHandler(handler)
+
+
 def run_job(job: JobConfig) -> bool:
-    """Runs a single backup job. Returns True on success."""
+    """Runs a single backup job, unless it is already running. Returns True on success."""
+
+    job_base_dir = job.base_dir / job.key
+    try:
+        job_base_dir.mkdir(parents=True, exist_ok=True)
+        lock_file = _acquire_job_lock(job_base_dir)
+    except OSError as exc:
+        print(f"[{job.name}] Could not prepare backup directory: {exc}", file=sys.stderr)
+        return False
+
+    if lock_file is None:
+        _report_locked_job(job, job_base_dir)
+        return False
+
+    with lock_file:
+        return _run_locked_job(job)
+
+
+def _run_locked_job(job: JobConfig) -> bool:
+    """Runs a job whose lock is held by the caller. Returns True on success."""
 
     job_base_dir = job.base_dir / job.key
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
