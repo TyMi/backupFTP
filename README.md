@@ -10,7 +10,7 @@ failure of each run.
 
 ## Requirements
 
-- Python 3.9 or newer
+- Python 3.9 or newer on Linux or another Unix (job locking uses `flock`)
 - No external packages needed for FTP(S) jobs (standard library only:
   `ftplib`, `smtplib`, `configparser`, `pathlib`, ...)
 - For SFTP jobs (`protocol = sftp`): the `paramiko` package
@@ -74,6 +74,16 @@ incomplete mirror is discarded) but keeps its log as `.failed.log` for
 troubleshooting; these are capped to the most recent `keep` (or `1`,
 whichever is larger) independently of the generations above, so they
 don't accumulate unbounded across repeated failures.
+
+## Concurrent runs
+
+Only one run per job can be active at a time: each run holds an exclusive
+lock on `<base_dir>/<job_key>/.lock`. A second run of the same job (e.g. a
+manual start while the cron run is still busy) is refused, logged as
+`.failed.log` and reported by email like any other failure. The lock is
+released automatically when the process ends, even after a crash, so the
+file itself never has to be deleted. Different jobs do not block each
+other.
 
 ## Incremental backups (hardlinks)
 
