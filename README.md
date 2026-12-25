@@ -134,6 +134,36 @@ one rule still only counts once). `keep` is ignored once any of these
 three is set. Leaving all three at their default of `0` keeps the
 existing flat `keep` behavior unchanged.
 
+## Protection against a wiped server
+
+A server that was emptied, or on which most files have become unreadable,
+still answers normally. Without a check, such runs would count as
+successful and rotation would replace all good generations within `keep`
+runs.
+
+Each run therefore compares its number of files with the last good
+generation. If it dropped by more than `max_shrink` percent (default:
+`50`, global and/or per job):
+
+- the new generation is kept and marked with an empty file
+  `<timestamp>.suspect` next to its log,
+- **no old generation is deleted**, for this run and all following ones
+  until the number of files is back or the change is confirmed,
+- a warning mail is sent, even with `notify_on_success = false`.
+
+If the change is intended (e.g. after a cleanup or a new `exclude`
+pattern), confirm it by deleting the markers:
+
+```bash
+rm <base_dir>/<job_key>/*.suspect
+```
+
+The next run then compares against the smaller generation and rotates
+normally again. `max_shrink = 100` turns the check off. While rotation is
+paused, generations add up; unchanged files are hardlinked and need no
+extra space. The check only looks at the number of files, not at their
+size or content.
+
 ## SFTP jobs
 
 Set `protocol = sftp` on a job (default: `ftp`) to use SFTP instead of
