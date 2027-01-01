@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import fcntl
 import fnmatch
 import ftplib
 import getpass
@@ -25,9 +26,10 @@ import stat
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from email.message import EmailMessage
 from pathlib import Path
+from typing import IO
 
 try:
     import paramiko
@@ -42,6 +44,7 @@ DEFAULT_SMTP_PORT = 25
 DEFAULT_KEEP_GENERATIONS = 7
 
 VALID_JOB_KEY = re.compile(r"^[a-zA-Z0-9_-]+$")
+LOCK_FILE_NAME = ".lock"
 DEFAULT_NOTIFY_ON_SUCCESS = True
 VALID_TLS_MODES = ("required", "preferred", "off")
 DEFAULT_TLS_MODE = "required"
@@ -49,9 +52,12 @@ VALID_PROTOCOLS = ("ftp", "sftp")
 DEFAULT_PROTOCOL = "ftp"
 DEFAULT_FTP_PORT = 21
 DEFAULT_SFTP_PORT = 22
+# Seconds without any data from the SFTP server before the connection is given up.
+SFTP_TIMEOUT = 30.0
 DEFAULT_RETRIES = 0
 DEFAULT_RETRY_BACKOFF = 5.0
 DEFAULT_CHECK_DISK_SPACE = True
+DEFAULT_MAX_SHRINK = 50
 
 # ftplib.all_errors is itself a tuple; concatenating (rather than nesting it
 # inside another except tuple) keeps the result flat, as required by except.
@@ -106,6 +112,7 @@ class JobConfig:
     retries: int
     retry_backoff: float
     check_disk_space: bool
+    max_shrink: int
     base_dir: Path
     keep: int
     keep_daily: int
@@ -229,6 +236,12 @@ def _validate_retry_backoff(section_name: str, value: float) -> float:
     return value
 
 
+def _validate_max_shrink(section_name: str, value: int) -> int:
+    if not 0 <= value <= 100:
+        raise ConfigError(f"Job '{section_name}': invalid max_shrink={value}, must be between 0 and 100")
+    return value
+
+
 def _check_config_permissions(config_path: Path, jobs: list[JobConfig]) -> None:
     has_plaintext_password = any(job.password or job.smtp_password for job in jobs)
     if not has_plaintext_password:
@@ -288,6 +301,9 @@ def load_config(config_path: Path) -> list[JobConfig]:
     global_check_disk_space = _parse_bool(
         global_section.get("check_disk_space"), DEFAULT_CHECK_DISK_SPACE
     )
+    global_max_shrink = _validate_max_shrink(
+        "global", int(global_section.get("max_shrink", DEFAULT_MAX_SHRINK))
+    )
 
     jobs: list[JobConfig] = []
     for section_name in parser.sections():
@@ -341,6 +357,9 @@ def load_config(config_path: Path) -> list[JobConfig]:
                 ),
                 check_disk_space=_parse_bool(
                     section.get("check_disk_space"), global_check_disk_space
+                ),
+                max_shrink=_validate_max_shrink(
+                    section_name, int(section.get("max_shrink", global_max_shrink))
                 ),
                 base_dir=Path(section.get("base_dir", str(global_base_dir))),
                 keep=_validate_keep(section_name, int(section.get("keep", global_keep)), gfs_active),
@@ -506,7 +525,13 @@ def connect_sftp(
             key_filename=ssh_key_file,
             timeout=30,
         )
-        sftp = client.open_sftp()
+        # client.connect(timeout=...) only covers the connection setup. Without a
+        # timeout on the channel itself, a server that stops answering would
+        # block the run forever.
+        channel = client.get_transport().open_session(timeout=SFTP_TIMEOUT)
+        channel.settimeout(SFTP_TIMEOUT)
+        channel.invoke_subsystem("sftp")
+        sftp = paramiko.SFTPClient(channel)
         logger.info("Connected via SFTP (host key verified) to %s:%d", sourceserver, port)
         return sftp, client
     except (paramiko.SSHException, OSError) as exc:
@@ -573,7 +598,7 @@ def _parse_mlsd_modify(value: str) -> float | None:
     UTC, but not every server complies) into a Unix timestamp."""
     try:
         dt = datetime.strptime(value.split(".", 1)[0], "%Y%m%d%H%M%S")
-        return dt.replace(tzinfo=timezone.utc).timestamp()
+        return dt.replace(tzinfo=UTC).timestamp()
     except ValueError:
         return None
 
@@ -586,6 +611,33 @@ def _find_latest_generation(job_base_dir: Path) -> Path | None:
         key=lambda d: d.name,
     )
     return generations[-1] if generations else None
+
+
+def _suspect_marker(generation: Path) -> Path:
+    return generation.with_name(f"{generation.name}.suspect")
+
+
+def _find_baseline_generation(job_base_dir: Path) -> Path | None:
+    """The newest generation that is not marked as suspiciously small."""
+    generations = sorted(
+        (d for d in job_base_dir.iterdir() if d.is_dir() and not d.name.startswith("tmp_")),
+        key=lambda d: d.name,
+    )
+    return next((d for d in reversed(generations) if not _suspect_marker(d).exists()), None)
+
+
+def _check_shrink(baseline: Path | None, new_files: int, max_shrink: int) -> str | None:
+    """Describes a suspicious drop in the number of files, None if there is none.
+
+    A wiped or mostly unreadable server otherwise looks like a successful
+    backup, and rotation would replace all good generations with empty ones.
+    """
+    if baseline is None:
+        return None
+    old_files = sum(len(files) for _, _, files in os.walk(baseline))
+    if (old_files - new_files) * 100 <= old_files * max_shrink:
+        return None
+    return f"only {new_files} file(s), {old_files} in generation {baseline.name}"
 
 
 def _try_reuse_from_previous(
@@ -760,6 +812,13 @@ def mirror_sftp(
                     os.utime(local_path, (mtime, mtime))
                 stats["files"] += 1
                 stats["bytes"] += actual_size
+            except TimeoutError as exc:
+                # Not a problem of this one file: every further request would
+                # run into the same timeout, so give up on the connection.
+                raise DownloadError(
+                    f"SFTP server stopped responding while reading {remote_path} "
+                    f"(no data for {SFTP_TIMEOUT:.0f} s)"
+                ) from exc
             except (OSError, paramiko.SSHException) as exc:
                 logger.warning("Skipping unreadable file %s: %s", remote_path, exc)
                 skipped.append(f"{remote_path}: {exc}")
@@ -918,6 +977,7 @@ def rotate_backups(
             old_log = base_dir / f"{old_dir.name}.log"
             if old_log.exists():
                 old_log.unlink()
+            _suspect_marker(old_dir).unlink(missing_ok=True)
 
         # .failed.log files from failed runs aren't generations and are
         # never covered by the cleanup above - cap how many accumulate.
@@ -1095,8 +1155,67 @@ def _connect_and_mirror(
             _clear_directory(tmp_dir)
 
 
+def _acquire_job_lock(job_base_dir: Path) -> IO[str] | None:
+    """Takes an exclusive, non-blocking lock for a job directory.
+
+    Returns the open lock file (closing it releases the lock), or None if
+    another process holds the lock. The kernel drops the lock when its owner
+    exits, so a crashed run never leaves a stale lock behind.
+    """
+    lock_file = open(job_base_dir / LOCK_FILE_NAME, "w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_file.close()
+        return None
+    except OSError as exc:
+        # e.g. a network filesystem without lock support: a backup without
+        # this protection is better than none.
+        print(f"Warning: cannot lock {job_base_dir} ({exc}), continuing without a lock", file=sys.stderr)
+    return lock_file
+
+
+def _report_locked_job(job: JobConfig, job_base_dir: Path) -> None:
+    """Logs and mails that a run was refused because another one is active."""
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path = job_base_dir / f"{timestamp}.failed.log"
+    logger = setup_logging(job.name, log_path)
+    try:
+        error = BackupError("another run of this job is still active - this run was not started")
+        logger.error("Backup for '%s' not started: %s", job.name, error)
+        try:
+            smtp_password = get_smtp_password(job)
+        except ConfigError as exc:
+            logger.error("No SMTP password available: %s", exc)
+            smtp_password = None
+        _notify_failure(job, log_path, error, smtp_password, logger)
+    finally:
+        for handler in list(logger.handlers):
+            handler.close()
+            logger.removeHandler(handler)
+
+
 def run_job(job: JobConfig) -> bool:
-    """Runs a single backup job. Returns True on success."""
+    """Runs a single backup job, unless it is already running. Returns True on success."""
+
+    job_base_dir = job.base_dir / job.key
+    try:
+        job_base_dir.mkdir(parents=True, exist_ok=True)
+        lock_file = _acquire_job_lock(job_base_dir)
+    except OSError as exc:
+        print(f"[{job.name}] Could not prepare backup directory: {exc}", file=sys.stderr)
+        return False
+
+    if lock_file is None:
+        _report_locked_job(job, job_base_dir)
+        return False
+
+    with lock_file:
+        return _run_locked_job(job)
+
+
+def _run_locked_job(job: JobConfig) -> bool:
+    """Runs a job whose lock is held by the caller. Returns True on success."""
 
     job_base_dir = job.base_dir / job.key
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1125,6 +1244,7 @@ def run_job(job: JobConfig) -> bool:
         smtp_password = get_smtp_password(job)
 
         prev_gen_dir = _find_latest_generation(job_base_dir)
+        baseline = _find_baseline_generation(job_base_dir)
         used_tls, skipped, stats = _connect_and_mirror(
             job, ftppasswd, tmp_dir, prev_gen_dir, logger
         )
@@ -1141,9 +1261,18 @@ def run_job(job: JobConfig) -> bool:
         except OSError as exc:
             raise RotationError(f"Could not rename log {tmp_log_path} to {final_log_path}: {exc}") from exc
 
-        rotate_backups(
-            job_base_dir, job.keep, logger, job.keep_daily, job.keep_weekly, job.keep_monthly
-        )
+        shrink = _check_shrink(baseline, stats["files"], job.max_shrink)
+        if shrink:
+            marker = _suspect_marker(final_dir)
+            try:
+                marker.touch()
+            except OSError as exc:
+                raise RotationError(f"Could not create {marker}: {exc}") from exc
+            logger.warning("Suspiciously small backup (%s) - old generations are kept, no rotation", shrink)
+        else:
+            rotate_backups(
+                job_base_dir, job.keep, logger, job.keep_daily, job.keep_weekly, job.keep_monthly
+            )
 
         if skipped:
             logger.warning(
@@ -1154,8 +1283,10 @@ def run_job(job: JobConfig) -> bool:
         else:
             logger.info("Backup for '%s' completed successfully", job.name)
 
-        if job.notify_on_success:
+        if job.notify_on_success or shrink:
             notes = []
+            if shrink:
+                notes.append("WARNING: suspiciously small, rotation paused")
             if not used_tls:
                 notes.append("INSECURE: plain-text FTP, no encryption")
             if skipped:
@@ -1169,6 +1300,12 @@ def run_job(job: JobConfig) -> bool:
                 f"Duration: {duration:.1f} s\n"
                 f"TLS/host key verified: {'yes' if used_tls else 'NO'}"
             )
+            if shrink:
+                body += (
+                    f"\n\nWARNING: suspiciously small backup: {shrink}.\n"
+                    "No old generation was deleted. Check the server. If the change is intended,\n"
+                    f"confirm it by deleting {job_base_dir}/*.suspect"
+                )
             if skipped:
                 body += "\n\nThe following files could not be backed up:\n" + "\n".join(skipped)
             send_mail(

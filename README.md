@@ -10,7 +10,7 @@ failure of each run.
 
 ## Requirements
 
-- Python 3.9 or newer
+- Python 3.12 or newer on Linux or another Unix (job locking uses `flock`)
 - No external packages needed for FTP(S) jobs (standard library only:
   `ftplib`, `smtplib`, `configparser`, `pathlib`, ...)
 - For SFTP jobs (`protocol = sftp`): the `paramiko` package
@@ -75,6 +75,16 @@ troubleshooting; these are capped to the most recent `keep` (or `1`,
 whichever is larger) independently of the generations above, so they
 don't accumulate unbounded across repeated failures.
 
+## Concurrent runs
+
+Only one run per job can be active at a time: each run holds an exclusive
+lock on `<base_dir>/<job_key>/.lock`. A second run of the same job (e.g. a
+manual start while the cron run is still busy) is refused, logged as
+`.failed.log` and reported by email like any other failure. The lock is
+released automatically when the process ends, even after a crash, so the
+file itself never has to be deleted. Different jobs do not block each
+other.
+
 ## Incremental backups (hardlinks)
 
 Every run compares each remote file's size and modification time (from
@@ -134,6 +144,36 @@ one rule still only counts once). `keep` is ignored once any of these
 three is set. Leaving all three at their default of `0` keeps the
 existing flat `keep` behavior unchanged.
 
+## Protection against a wiped server
+
+A server that was emptied, or on which most files have become unreadable,
+still answers normally. Without a check, such runs would count as
+successful and rotation would replace all good generations within `keep`
+runs.
+
+Each run therefore compares its number of files with the last good
+generation. If it dropped by more than `max_shrink` percent (default:
+`50`, global and/or per job):
+
+- the new generation is kept and marked with an empty file
+  `<timestamp>.suspect` next to its log,
+- **no old generation is deleted**, for this run and all following ones
+  until the number of files is back or the change is confirmed,
+- a warning mail is sent, even with `notify_on_success = false`.
+
+If the change is intended (e.g. after a cleanup or a new `exclude`
+pattern), confirm it by deleting the markers:
+
+```bash
+rm <base_dir>/<job_key>/*.suspect
+```
+
+The next run then compares against the smaller generation and rotates
+normally again. `max_shrink = 100` turns the check off. While rotation is
+paused, generations add up; unchanged files are hardlinked and need no
+extra space. The check only looks at the number of files, not at their
+size or content.
+
 ## SFTP jobs
 
 Set `protocol = sftp` on a job (default: `ftp`) to use SFTP instead of
@@ -147,6 +187,9 @@ FTP(S). Relevant options (global or per job):
 - `known_hosts_file`: path to a `known_hosts`-format file used, in
   addition to the system's own known hosts, to verify the server's host
   key.
+
+A server that sends no data for 30 seconds is treated as a connection
+error: the attempt is aborted and repeated according to `retries`.
 
 The server's host key is **always verified** (against the system's known
 hosts and/or `known_hosts_file`) and the connection is refused if it is
