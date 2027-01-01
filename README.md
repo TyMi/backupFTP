@@ -10,7 +10,7 @@ failure of each run.
 
 ## Requirements
 
-- Python 3.9 or newer
+- Python 3.12 or newer
 - No external packages needed for FTP(S) jobs (standard library only:
   `ftplib`, `smtplib`, `configparser`, `pathlib`, ...)
 - For SFTP jobs (`protocol = sftp`): the `paramiko` package

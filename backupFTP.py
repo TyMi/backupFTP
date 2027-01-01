@@ -25,7 +25,7 @@ import stat
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -573,7 +573,7 @@ def _parse_mlsd_modify(value: str) -> float | None:
     UTC, but not every server complies) into a Unix timestamp."""
     try:
         dt = datetime.strptime(value.split(".", 1)[0], "%Y%m%d%H%M%S")
-        return dt.replace(tzinfo=timezone.utc).timestamp()
+        return dt.replace(tzinfo=UTC).timestamp()
     except ValueError:
         return None
 
