@@ -62,6 +62,10 @@ notify_on_success = true
 ; disk space (10% margin); fail early instead of running out of space
 ; mid-transfer. Costs one extra listing pass over the whole tree.
 ; check_disk_space = true
+; Pause the rotation and send a warning if a run has this many percent
+; fewer files than the last good generation (default: 50). 100 = off.
+; See README "Protection against a wiped server".
+; max_shrink = 50
 
 ; One job per section. The section name (here "example1") is used as the
 ; directory name under base_dir (only a-z, 0-9, - and _) and serves as the

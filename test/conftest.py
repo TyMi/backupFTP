@@ -264,6 +264,7 @@ def make_job(**overrides) -> bftp.JobConfig:
         retries=0,
         retry_backoff=5.0,
         check_disk_space=False,
+        max_shrink=50,
         base_dir=Path("/tmp"),
         keep=7,
         keep_daily=0,
