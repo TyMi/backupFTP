@@ -21,7 +21,6 @@ import os
 import re
 import shutil
 import smtplib
-import socket
 import ssl
 import stat
 import sys
@@ -813,7 +812,7 @@ def mirror_sftp(
                     os.utime(local_path, (mtime, mtime))
                 stats["files"] += 1
                 stats["bytes"] += actual_size
-            except socket.timeout as exc:
+            except TimeoutError as exc:
                 # Not a problem of this one file: every further request would
                 # run into the same timeout, so give up on the connection.
                 raise DownloadError(
